@@ -175,13 +175,19 @@ public interface DocumentEmbeddingOpenAIRepository extends JpaRepository<Documen
     //
     // The caller drops words common to most chunks first. Ranking every chunk that matches
     // "rat" or "gene" is what made the old OR-everything query take up to 44 s.
-    @Query(value = "SELECT de.id, de.chunk, de.file_name AS fileName, de.created_at AS createdAt, " +
-            "de.rgd_id AS rgdId, de.section, " +
-            "ts_rank(de.tsv, q) AS similarityScore " +
-            "FROM document_embeddings de, to_tsquery('simple', :tsquery) AS q " +
-            "WHERE de.tsv @@ q " +
-            "AND (de.section IS NULL OR de.section NOT IN (:excludedSections)) " +
-            "ORDER BY ts_rank(de.tsv, q) DESC " +
+    //
+    // At most 2,000 matches are ranked. ts_rank reads each match's tsv, mostly from disk, so a
+    // query matching 85,771 chunks took 45 s to pick its top 80 on rgd_rag; capped, 57 ms.
+    // The caller keeps its queries well under the cap, so it only bites on an unforeseen case.
+    @Query(value = "SELECT m.id, m.chunk, m.file_name AS fileName, m.created_at AS createdAt, " +
+            "m.rgd_id AS rgdId, m.section, " +
+            "ts_rank(m.tsv, to_tsquery('simple', :tsquery)) AS similarityScore " +
+            "FROM (SELECT de.id, de.chunk, de.file_name, de.created_at, de.rgd_id, de.section, de.tsv " +
+            "      FROM document_embeddings de " +
+            "      WHERE de.tsv @@ to_tsquery('simple', :tsquery) " +
+            "      AND (de.section IS NULL OR de.section NOT IN (:excludedSections)) " +
+            "      LIMIT 2000) m " +
+            "ORDER BY similarityScore DESC " +
             "LIMIT :k", nativeQuery = true)
     List<DocumentEmbeddingProjection> findByTsquery(
             @Param("tsquery") String tsquery,

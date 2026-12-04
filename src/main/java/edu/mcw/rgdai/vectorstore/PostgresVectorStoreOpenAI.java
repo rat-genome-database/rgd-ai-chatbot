@@ -486,8 +486,10 @@ public class PostgresVectorStoreOpenAI implements VectorStore {
             entityManager.createNativeQuery("SET hnsw.ef_search = 400").executeUpdate();
 
             // Generate embedding for vector search
+            long tEmbed = System.currentTimeMillis();
             EmbeddingResponse response = embeddingModel.embedForResponse(List.of(query));
             float[] queryEmbedding = response.getResults().get(0).getOutput();
+            long tVector = System.currentTimeMillis();
 
             // 1. Vector search (primary)
             List<DocumentEmbeddingProjection> vectorResults;
@@ -502,6 +504,7 @@ public class PostgresVectorStoreOpenAI implements VectorStore {
             // 2. Full-text search — catches exact terms the embedding misses. A symbol like
             // "LH/Mav" has almost no semantic signal, so cosine similarity drifts toward
             // unrelated text while a lexical match lands it exactly.
+            long tText = System.currentTimeMillis();
             List<DocumentEmbeddingProjection> textResults = new ArrayList<>();
             if (fullTextEnabled) {
                 try {
@@ -513,10 +516,14 @@ public class PostgresVectorStoreOpenAI implements VectorStore {
             }
 
             // 3. File-name matching (supplementary) — ensures entity-specific chunks are in candidate set
+            long tFileName = System.currentTimeMillis();
             List<DocumentEmbeddingProjection> fileNameResults = fileNameSearch(query, queryEmbedding);
+            long tDone = System.currentTimeMillis();
 
             LOG.info("Vector search returned {}, full-text returned {}, file-name match returned {}",
                     vectorResults.size(), textResults.size(), fileNameResults.size());
+            LOG.info("Hybrid search timing: embedding {} ms, vector {} ms, full-text {} ms, file-name {} ms",
+                    tVector - tEmbed, tText - tVector, tFileName - tText, tDone - tFileName);
 
             // 4. Reciprocal Rank Fusion across the two scored arms.
             //

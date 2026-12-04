@@ -42,6 +42,20 @@ class FullTextTerms {
     private static final int SAMPLE_ROWS = 200_000;
 
     /**
+     * Sampled chunks a word must appear in to have its share recorded. Words below it are
+     * truly rare, a few hundred chunks at most in the whole index.
+     */
+    private static final int MIN_SAMPLED_DOCS = 5;
+
+    /**
+     * Most chunks the any-word (OR) top-up may be expected to match. Below rareFraction is not
+     * rare enough on its own: 1% of 6.7M chunks is 67,000, and ranking that many reads most of
+     * them from disk. "Metabol" matched 85,771 chunks; OR-ed with "mc4r" and "melanocortin" it
+     * took the top-up to 45 s on rgd_rag, and its matches would have buried theirs anyway.
+     */
+    private static final double MAX_OR_ROWS = 2_000;
+
+    /**
      * Words of how people ask, not what they ask about. They are rare in the index, so left in
      * they would count as rare terms: "tell me about the SHR strain" would AND "tell" with
      * "shr", which almost no chunk has, then top up with chunks that merely say "tell".
@@ -59,8 +73,12 @@ class FullTextTerms {
     private final double rareFraction;
     private final long refreshMillis;
 
-    /** Share of chunks for every word at or above {@code rareFraction}; absent = rare. */
+    /** Share of chunks for every word in at least {@link #MIN_SAMPLED_DOCS} sampled chunks; absent = rarer. */
     private volatile Map<String, Double> frequent;
+    /** Chunks in the index when the shares were read, to turn a share into a row estimate. */
+    private volatile double indexRows;
+    /** The share given to a word too rare to be recorded: the recording threshold itself. */
+    private volatile double floorShare;
     /** {@link #QUESTION_WORDS} as lexemes. */
     private volatile java.util.Set<String> questionWords = java.util.Set.of();
     private volatile long loadedAt;
@@ -102,8 +120,8 @@ class FullTextTerms {
             if (questionWords.contains(lexeme)) {
                 continue;
             }
-            Double share = shares.get(lexeme);
-            if (share == null) {
+            double share = shares.getOrDefault(lexeme, floorShare);
+            if (share < rareFraction) {
                 kept.add(lexeme);
                 rare.add(lexeme);
             } else if (share < commonFraction) {
@@ -113,7 +131,22 @@ class FullTextTerms {
         if (kept.isEmpty()) {
             return new Plan(null, null, kept);
         }
-        return new Plan(join(kept, " & "), rare.isEmpty() ? null : join(rare, " | "), kept);
+
+        // The rarest words first, while their matches together stay within MAX_OR_ROWS.
+        rare.sort(java.util.Comparator.comparingDouble(w -> shares.getOrDefault(w, floorShare)));
+        List<String> any = new ArrayList<>();
+        double expected = 0;
+        for (String word : rare) {
+            double rows = shares.getOrDefault(word, floorShare) * indexRows;
+            if (expected + rows > MAX_OR_ROWS) {
+                LOG.info("Full-text: \"{}\" left out of the any-word search, in about {} chunks",
+                        word, Math.round(rows));
+                continue;
+            }
+            expected += rows;
+            any.add(word);
+        }
+        return new Plan(join(kept, " & "), any.isEmpty() ? null : join(any, " | "), kept);
     }
 
     /** Lexemes as a tsquery for the 'simple' configuration, each quoted so none is re-parsed. */
@@ -165,7 +198,7 @@ class FullTextTerms {
             List<Object[]> stats = entityManager.createNativeQuery(
                             "SELECT word, ndoc FROM ts_stat(?1) WHERE ndoc >= ?2")
                     .setParameter(1, sample)
-                    .setParameter(2, Math.max(1.0, rareFraction * sampleRows))
+                    .setParameter(2, MIN_SAMPLED_DOCS)
                     .getResultList();
             for (Object[] row : stats) {
                 shares.put((String) row[0], ((Number) row[1]).doubleValue() / sampleRows);
@@ -176,12 +209,15 @@ class FullTextTerms {
                 .setParameter(1, QUESTION_WORDS)
                 .getResultList();
         questionWords = java.util.Set.copyOf(stems);
+        indexRows = Math.max(rows, sampleRows);
+        floorShare = sampleRows > 0 ? (double) MIN_SAMPLED_DOCS / sampleRows : 0;
         frequent = shares;
         loadedAt = System.currentTimeMillis();
         long common = shares.values().stream().filter(s -> s >= commonFraction).count();
+        long notRare = shares.values().stream().filter(s -> s >= rareFraction && s < commonFraction).count();
         LOG.info("Full-text word frequencies: {} sampled chunks ({}%), {} common words dropped from queries, "
-                        + "{} more not treated as rare; {} ms",
+                        + "{} more not treated as rare, {} rare words with recorded shares; {} ms",
                 sampleRows, String.format(java.util.Locale.ROOT, "%.1f", percent), common,
-                shares.size() - common, loadedAt - start);
+                notRare, shares.size() - common - notRare, loadedAt - start);
     }
 }
